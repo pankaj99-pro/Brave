@@ -1,18 +1,30 @@
 # BraveO
 
-BraveO is a lightweight Android browser that opens YouTube in its mobile website
-and lets you navigate to other sites using the address bar.
+BraveO is a lightweight Android browser with a new-tab home screen, a feed
+placeholder, a quick-access sheet, and a WebView for browsing websites such as
+YouTube.
 
-## Browser and video controls
+## Home and browsing
 
-The browser UI provides an address/search bar, back and forward navigation,
-home, reload, loading feedback, and network error recovery. Browser controls
-overlay the page, hide after a short idle period, and reappear when the page is
-touched or scrolled toward the top. YouTube fullscreen requests are handled
-natively. Fit, Fill, Original, and 1.0x-1.5x controls are available in
-fullscreen; closing the video-size panel leaves playback fullscreen and a
-compact button reopens it. Fill is enabled only when the page exposes video
-dimensions. The scale is applied to WebView's fullscreen custom view, so
+The home screen has a search/address field, working YouTube and Music shortcuts,
+a Discover feed entry, and a quick-access Apps sheet. Search submits to Brave
+Search or navigates to a URL. The feed currently shows an honest unavailable
+state because no news provider is configured. Downloads, history, bookmarks,
+settings, rewards, and tab management are not implemented; unavailable actions
+are shown as such.
+
+The browser uses one retained WebView instance while switching between Home,
+Feed, and active browsing. Its page remains full-size under overlaid controls.
+Browser controls hide after idle; an edge button brings them back, and scrolling
+up also reveals them. Back/forward navigation, reload, loading feedback, and
+network error recovery remain available.
+
+YouTube fullscreen requests are handled natively. Fit, Fill, Original, and
+1.0x-1.5x controls are available in fullscreen; closing the video-size panel
+leaves playback fullscreen and a compact button reopens it. Fill is enabled
+only when the page exposes video dimensions. Inline video size follows
+YouTube's responsive layout; no fixed-height or crop workaround is applied.
+Fullscreen scaling is applied to WebView's fullscreen custom view, so
 compatibility may vary between WebView providers and needs device testing.
 
 The WebView enables JavaScript and DOM storage because YouTube needs them, while
@@ -45,7 +57,9 @@ The app requires Android API 26 or newer.
 
 ## Important limitations
 
-The app does not block YouTube's own video ads and will not bypass YouTube
-advertising, authentication, DRM, or playback restrictions. Ordinary third-party
-web-content filtering is a separate future feature and cannot guarantee that
-all tracking or advertising is removed.
+The home wallpaper and feed illustrations are original gradients/shapes rather
+than the reference's photographic artwork. The app does not block YouTube's own
+video ads and will not bypass YouTube advertising, authentication, DRM, or
+playback restrictions. Ordinary third-party web-content filtering is a
+separate future feature and cannot guarantee that all tracking or advertising
+is removed.
