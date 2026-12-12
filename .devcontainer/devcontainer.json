@@ -1,0 +1,17 @@
+{
+  "name": "BraveO Android",
+  "features": {
+    "ghcr.io/devcontainers/features/java:1": {
+      "version": "21",
+      "installMaven": false,
+      "installGradle": false
+    }
+  },
+  "containerEnv": {
+    "JAVA_HOME": "/home/codespace/.local/share/fullscreen-tube/jdk21",
+    "ANDROID_HOME": "/home/codespace/Android/Sdk",
+    "ANDROID_SDK_ROOT": "/home/codespace/Android/Sdk",
+    "PATH": "/home/codespace/.local/share/fullscreen-tube/jdk21/bin:/home/codespace/Android/Sdk/cmdline-tools/latest/bin:/home/codespace/Android/Sdk/platform-tools:${containerEnv:PATH}"
+  },
+  "postCreateCommand": "bash .devcontainer/setup-android.sh"
+}
