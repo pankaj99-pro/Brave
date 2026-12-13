@@ -20,7 +20,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -36,7 +38,15 @@ import androidx.compose.ui.unit.sp
 @Composable
 internal fun BrowserAppsSheet(
     onDismiss: () -> Unit,
-    onSearchService: (String) -> Unit
+    onSearchService: (String) -> Unit,
+    blockingEnabled: Boolean,
+    filtersReady: Boolean,
+    filtersUpdating: Boolean,
+    filterStatus: String,
+    loadedListCount: Int,
+    blockedRequestCount: Long,
+    onBlockingEnabledChange: (Boolean) -> Unit,
+    onRefreshFilters: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -121,25 +131,57 @@ internal fun BrowserAppsSheet(
                 shape = RoundedCornerShape(18.dp),
                 color = Color(0xFFF4F3F7)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Privacy basics",
-                            color = BrowserInk,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            "Third-party cookies are disabled in the browser.",
-                            modifier = Modifier.padding(top = 3.dp),
-                            color = BrowserMuted,
-                            fontSize = 12.sp
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 13.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Content filtering",
+                                color = BrowserInk,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                filterStatus,
+                                modifier = Modifier.padding(top = 3.dp),
+                                color = BrowserMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(
+                            checked = blockingEnabled,
+                            onCheckedChange = onBlockingEnabledChange
                         )
                     }
-                    BrowserGlyph(BrowserGlyph.Sparkle, tint = BravePurple)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (filtersReady) {
+                                "$loadedListCount lists · $blockedRequestCount requests blocked"
+                            } else {
+                                "Filtering becomes active when lists are available"
+                            },
+                            modifier = Modifier.weight(1f),
+                            color = BrowserMuted,
+                            fontSize = 11.sp
+                        )
+                        TextButton(
+                            onClick = onRefreshFilters,
+                            enabled = !filtersUpdating
+                        ) {
+                            Text(if (filtersUpdating) "Updating" else "Refresh")
+                        }
+                    }
+                    Text(
+                        "Third-party cookies are also disabled. YouTube ads may still appear; playback endpoints are not blanket-blocked.",
+                        modifier = Modifier.padding(top = 2.dp),
+                        color = BrowserMuted,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp
+                    )
                 }
             }
 

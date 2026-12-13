@@ -34,6 +34,8 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.webkit:webkit:1.18.0")
+    implementation("io.github.mlm-games:adblock:0.1.3")
 }
 
 android.applicationVariants.all {

@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -54,7 +55,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowInsetsControllerCompat
 import com.fullscreen.tube.R
+import com.fullscreen.tube.browser.AdBlockInstaller
+import com.fullscreen.tube.browser.AdBlockRuntime
 import com.fullscreen.tube.browser.FullscreenVideoController
+import com.fullscreen.tube.browser.RequestPipeline
 import com.fullscreen.tube.browser.VideoDisplayMode
 import com.fullscreen.tube.browser.createYouTubeWebView
 import kotlinx.coroutines.delay
@@ -75,8 +79,14 @@ fun YouTubeBrowserScreen() {
     val activity = context as ComponentActivity
     val keyboardController = LocalSoftwareKeyboardController.current
     val fullscreenController = remember(activity) { FullscreenVideoController(activity) }
+    val adBlockRuntime = remember(context.applicationContext) {
+        AdBlockRuntime(context.applicationContext)
+    }
+    val requestPipeline = remember(adBlockRuntime) { RequestPipeline(adBlockRuntime) }
+    val adBlockState by adBlockRuntime.state.collectAsState()
 
     var webView by remember { mutableStateOf<WebView?>(null) }
+    var adBlockInstaller by remember { mutableStateOf<AdBlockInstaller?>(null) }
     var destination by remember { mutableStateOf(BrowserDestination.HOME) }
     var address by remember { mutableStateOf("") }
     var homeSearch by remember { mutableStateOf("") }
@@ -110,6 +120,7 @@ fun YouTubeBrowserScreen() {
         if (activeWebView == null) {
             pendingNavigation = target
         } else {
+            adBlockInstaller?.prepareDocumentStart(target)
             activeWebView.loadUrl(target)
         }
         keyboardController?.hide()
@@ -145,6 +156,10 @@ fun YouTubeBrowserScreen() {
             isAppearanceLightStatusBars = destination != BrowserDestination.HOME
             isAppearanceLightNavigationBars = true
         }
+    }
+
+    LaunchedEffect(adBlockRuntime) {
+        adBlockRuntime.start()
     }
 
     LaunchedEffect(
@@ -192,9 +207,10 @@ fun YouTubeBrowserScreen() {
         }
     }
 
-    DisposableEffect(fullscreenController) {
+    DisposableEffect(fullscreenController, adBlockRuntime) {
         onDispose {
             fullscreenController.hideCustomView()
+            adBlockInstaller?.close()
             webView?.let { view ->
                 view.stopLoading()
                 view.webChromeClient = null
@@ -204,6 +220,7 @@ fun YouTubeBrowserScreen() {
                 view.destroy()
             }
             webView = null
+            adBlockRuntime.close()
         }
     }
 
@@ -226,9 +243,13 @@ fun YouTubeBrowserScreen() {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { viewContext ->
+                    adBlockRuntime.installServiceWorkerClient(requestPipeline)
                     createYouTubeWebView(
                         context = viewContext,
                         fullscreenVideoController = fullscreenController,
+                        adBlockRuntime = adBlockRuntime,
+                        requestPipeline = requestPipeline,
+                        onInstallerCreated = { adBlockInstaller = it },
                         onPageStarted = { url ->
                             address = url
                             progress = 0
@@ -283,6 +304,7 @@ fun YouTubeBrowserScreen() {
                             if (destination == BrowserDestination.BROWSER) View.VISIBLE else View.INVISIBLE
                         pendingNavigation?.let { target ->
                             pendingNavigation = null
+                            adBlockInstaller?.prepareDocumentStart(target)
                             createdWebView.loadUrl(target)
                         }
                     }
@@ -360,7 +382,21 @@ fun YouTubeBrowserScreen() {
     if (showApps) {
         BrowserAppsSheet(
             onDismiss = { showApps = false },
-            onSearchService = ::openSearchQuery
+            onSearchService = ::openSearchQuery,
+            blockingEnabled = adBlockState.enabled,
+            filtersReady = adBlockState.ready && adBlockState.loadedListCount > 0,
+            filtersUpdating = adBlockState.updating,
+            filterStatus = adBlockState.statusMessage,
+            loadedListCount = adBlockState.loadedListCount,
+            blockedRequestCount = adBlockState.blockedRequestCount,
+            onBlockingEnabledChange = { enabled ->
+                adBlockRuntime.setBlockingEnabled(enabled)
+                if (destination == BrowserDestination.BROWSER) {
+                    adBlockInstaller?.prepareDocumentStart(address)
+                    webView?.reload()
+                }
+            },
+            onRefreshFilters = adBlockRuntime::refreshFilters
         )
     }
 
