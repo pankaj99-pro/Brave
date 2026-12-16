@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONException
 import org.mlm.adblock.AdblockEngine
 import org.mlm.adblock.BlockDecision
 import java.io.BufferedInputStream
@@ -27,6 +29,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -35,9 +38,61 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
+internal enum class ShieldBlockingLevel(val label: String) {
+    AGGRESSIVE("Aggressive"),
+    STANDARD("Standard"),
+    DISABLED("Disabled")
+}
+
+@androidx.compose.runtime.Immutable
+internal data class AdBlockStats(
+    val blockedRequestsCount: Long = 0L,
+    val heuristicCatchesCount: Long = 0L,
+    val estimatedBytesSaved: Long = 0L,
+    val lastUpdatedTimestamp: Long = 0L
+)
+
+internal class AdBlockStatsTracker(
+    private val estimatedBytesPerBlock: Long = 28_672L,
+    private val estimatedBytesPerHeuristic: Long = 65_536L
+) {
+    private val _stats = MutableStateFlow(AdBlockStats())
+    val stats: StateFlow<AdBlockStats> = _stats.asStateFlow()
+
+    fun recordBlockedRequest() {
+        _stats.update {
+            it.copy(
+                blockedRequestsCount = it.blockedRequestsCount + 1L,
+                estimatedBytesSaved = it.estimatedBytesSaved + estimatedBytesPerBlock
+            )
+        }
+    }
+
+    fun recordHeuristicCatch() {
+        _stats.update {
+            it.copy(
+                heuristicCatchesCount = it.heuristicCatchesCount + 1L,
+                estimatedBytesSaved = it.estimatedBytesSaved + estimatedBytesPerHeuristic
+            )
+        }
+    }
+
+    fun recordFilterUpdated(timestampMs: Long) {
+        _stats.update { it.copy(lastUpdatedTimestamp = timestampMs) }
+    }
+}
+
+@androidx.compose.runtime.Immutable
 internal data class AdBlockUiState(
     val enabled: Boolean = true,
+    val blockingLevel: ShieldBlockingLevel = ShieldBlockingLevel.AGGRESSIVE,
+    val blockRedirectsAndPopups: Boolean = true,
+    val stripTrackingParams: Boolean = true,
+    val backgroundPlayEnabled: Boolean = true,
     val ready: Boolean = false,
     val updating: Boolean = true,
     val loadedListCount: Int = 0,
@@ -58,28 +113,165 @@ private data class CachedFilterBundle(
     val updatedAt: Long
 )
 
+internal val YOUTUBE_MUSIC_COSMETIC_EXCEPTIONS = """
+    music.youtube.com#@#ytmusic-app
+    music.youtube.com#@#ytmusic-app-layout
+    music.youtube.com#@#ytmusic-nav-bar
+    music.youtube.com#@##browse-page
+    music.youtube.com#@#ytmusic-browse-response
+    music.youtube.com#@#ytmusic-section-list-renderer
+    music.youtube.com#@#ytmusic-player
+    music.youtube.com#@##player
+    music.youtube.com#@#ytmusic-popup-container
+    music.youtube.com#@#tp-yt-iron-dropdown
+    music.youtube.com#@#tp-yt-iron-overlay-backdrop
+    youtube.com#@#ytm-app
+    youtube.com#@#ytm-watch
+    youtube.com#@#ytm-page-manager
+    youtube.com#@#ytm-watch-flexy
+    youtube.com#@##player-container-id
+    youtube.com#@#ytd-app
+    youtube.com#@#ytd-page-manager
+    youtube.com#@#ytd-watch-flexy
+""".trimIndent()
+
+internal fun ensureResourceAliases(rawJson: String): String {
+    return try {
+        val array = JSONArray(rawJson)
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            if (item.optString("name") == "noop-1s.mp4") {
+                val aliases = item.optJSONArray("aliases") ?: JSONArray().also {
+                    item.put("aliases", it)
+                }
+                var hasNoopMp4 = false
+                for (j in 0 until aliases.length()) {
+                    if (aliases.optString(j) == "noopmp4") {
+                        hasNoopMp4 = true
+                        break
+                    }
+                }
+                if (!hasNoopMp4) {
+                    aliases.put("noopmp4")
+                }
+                break
+            }
+        }
+        array.toString()
+    } catch (_: JSONException) {
+        rawJson
+    }
+}
+
+internal object AdSlipQuarantinePolicy {
+    private val PROTECTED_ROOTS = setOf(
+        "googlevideo.com",
+        "youtube.com",
+        "youtu.be",
+        "ytimg.com",
+        "googleapis.com",
+        "google.com",
+        "gstatic.com"
+    )
+
+    fun isQuarantineSafeHost(host: String): Boolean {
+        val normalized = host.lowercase().trimEnd('.')
+        if (normalized.isBlank() || !normalized.contains('.')) return false
+        return PROTECTED_ROOTS.none { root ->
+            normalized == root || normalized.endsWith(".$root")
+        }
+    }
+
+    fun buildQuarantineRule(suspectUrl: String, currentPageUrl: String): String? {
+        val host = try {
+            URI(suspectUrl).host?.lowercase()?.trimEnd('.')
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (!isQuarantineSafeHost(host)) return null
+        if (currentPageUrl.isNotBlank() && !isCrossSiteNavigation(suspectUrl, currentPageUrl)) {
+            return null
+        }
+        return "||$host^"
+    }
+}
+
+internal class AdSlipRateLimiter(
+    private val cooldownMs: Long = 15 * 60 * 1000L,
+    private val nowMs: () -> Long = { System.currentTimeMillis() }
+) {
+    private val lastHealAt = AtomicLong(0L)
+
+    fun tryAcquire(): Boolean {
+        val now = nowMs()
+        val prev = lastHealAt.get()
+        if (prev != 0L && now - prev < cooldownMs) return false
+        return lastHealAt.compareAndSet(prev, now)
+    }
+}
+
 internal class AdBlockRuntime(context: Context) : AutoCloseable {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val started = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val updateInProgress = AtomicBoolean(false)
-    private val enabled = AtomicBoolean(
-        appContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-            .getBoolean(PREFERENCE_ENABLED, true)
+    private val prefs = appContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+    private val enabled = AtomicBoolean(prefs.getBoolean(PREFERENCE_ENABLED, true))
+    private val redirectAndPopupBlocking = AtomicBoolean(
+        prefs.getBoolean(PREFERENCE_BLOCK_REDIRECTS_POPUPS, true)
     )
+    private val trackingParamStripping = AtomicBoolean(
+        prefs.getBoolean(PREFERENCE_STRIP_TRACKING, true)
+    )
+    private val backgroundPlay = AtomicBoolean(
+        prefs.getBoolean(PREFERENCE_BACKGROUND_PLAY, true)
+    )
+    private val mediaPlaying = MutableStateFlow(false)
     private val activePage = AtomicReference("")
     private val generationCounter = AtomicLong(0)
-    private val engineLock = Any()
+    private val blockedRequestCounter = AtomicLong(0)
+    private val failOpenCounter = AtomicLong(0)
+    private val unknownSourceCounter = AtomicLong(0)
+    private val engineRwLock = ReentrantReadWriteLock()
+    @Volatile
     private var engine: AdblockEngine? = null
+    private val engineSnapshot = AtomicReference<AdblockEngine?>(null)
     private var serviceWorkerClientInstalled = false
     private val cacheFile = File(appContext.filesDir, "content-filters.txt")
-    private val _state = MutableStateFlow(AdBlockUiState(enabled = enabled.get()))
+    private val quarantineFile = File(appContext.filesDir, QUARANTINE_FILE_NAME)
+    private val adSlipRateLimiter = AdSlipRateLimiter(AD_SLIP_HEAL_COOLDOWN_MS)
+    private val statsTracker = AdBlockStatsTracker()
+    private val _state = MutableStateFlow(
+        AdBlockUiState(
+            enabled = enabled.get(),
+            blockingLevel = loadInitialBlockingLevel(),
+            blockRedirectsAndPopups = redirectAndPopupBlocking.get(),
+            stripTrackingParams = trackingParamStripping.get(),
+            backgroundPlayEnabled = backgroundPlay.get()
+        )
+    )
 
     val state: StateFlow<AdBlockUiState> = _state.asStateFlow()
+    val stats: StateFlow<AdBlockStats> = statsTracker.stats
     val isBlockingEnabled: Boolean get() = enabled.get()
+    val isRedirectAndPopupBlockingEnabled: Boolean get() = isBlockingEnabled && redirectAndPopupBlocking.get()
+    val isTrackingParamStrippingEnabled: Boolean get() = isBlockingEnabled && trackingParamStripping.get()
+    val isBackgroundPlayEnabled: Boolean get() = backgroundPlay.get()
+    @Volatile
+    var isDarkModeEnabled: Boolean = true
+        private set
+    val isMediaPlaying: Boolean get() = mediaPlaying.value
+    val mediaPlayingState: StateFlow<Boolean> = mediaPlaying.asStateFlow()
     val generation: Long get() = generationCounter.get()
     val currentPageUrl: String get() = activePage.get()
+
+    private fun loadInitialBlockingLevel(): ShieldBlockingLevel {
+        if (!enabled.get()) return ShieldBlockingLevel.DISABLED
+        val saved = prefs.getString(PREFERENCE_BLOCKING_LEVEL, ShieldBlockingLevel.AGGRESSIVE.name)
+        return ShieldBlockingLevel.entries.firstOrNull { it.name == saved }
+            ?: ShieldBlockingLevel.AGGRESSIVE
+    }
 
     fun start() {
         if (started.compareAndSet(false, true)) {
@@ -88,53 +280,116 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
     }
 
     fun setBlockingEnabled(value: Boolean) {
-        enabled.set(value)
-        appContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(PREFERENCE_ENABLED, value)
+        val level = if (value) {
+            _state.value.blockingLevel.takeIf { it != ShieldBlockingLevel.DISABLED }
+                ?: ShieldBlockingLevel.AGGRESSIVE
+        } else {
+            ShieldBlockingLevel.DISABLED
+        }
+        setBlockingLevel(level)
+    }
+
+    fun setBlockingLevel(level: ShieldBlockingLevel) {
+        val isEnabled = level != ShieldBlockingLevel.DISABLED
+        enabled.set(isEnabled)
+        prefs.edit()
+            .putBoolean(PREFERENCE_ENABLED, isEnabled)
+            .putString(PREFERENCE_BLOCKING_LEVEL, level.name)
             .apply()
-        _state.update { it.copy(enabled = value) }
+        _state.update { it.copy(enabled = isEnabled, blockingLevel = level) }
+    }
+
+    fun setRedirectAndPopupBlocking(value: Boolean) {
+        redirectAndPopupBlocking.set(value)
+        prefs.edit().putBoolean(PREFERENCE_BLOCK_REDIRECTS_POPUPS, value).apply()
+        _state.update { it.copy(blockRedirectsAndPopups = value) }
+    }
+
+    fun setTrackingParamStripping(value: Boolean) {
+        trackingParamStripping.set(value)
+        prefs.edit().putBoolean(PREFERENCE_STRIP_TRACKING, value).apply()
+        _state.update { it.copy(stripTrackingParams = value) }
+    }
+
+    fun setBackgroundPlayEnabled(value: Boolean) {
+        backgroundPlay.set(value)
+        prefs.edit().putBoolean(PREFERENCE_BACKGROUND_PLAY, value).apply()
+        _state.update { it.copy(backgroundPlayEnabled = value) }
+    }
+
+    fun setDarkModeEnabled(value: Boolean) {
+        isDarkModeEnabled = value
+    }
+
+    fun setMediaPlaying(playing: Boolean) {
+        mediaPlaying.value = playing
     }
 
     fun refreshFilters() {
         scope.launch { refreshFilters(force = true) }
     }
 
+    fun onAdSlipDetected(reason: String, suspectUrl: String? = null): Boolean {
+        if (closed.get() || !isBlockingEnabled) return false
+        Log.i(TAG, "Ad-slip heuristic triggered: $reason")
+        statsTracker.recordHeuristicCatch()
+        if (!suspectUrl.isNullOrBlank()) {
+            AdSlipQuarantinePolicy.buildQuarantineRule(suspectUrl, currentPageUrl)?.let { rule ->
+                recordQuarantineRule(rule)
+            }
+        }
+        if (!adSlipRateLimiter.tryAcquire()) return false
+        scope.launch { healYouTubeFilters() }
+        return true
+    }
+
     fun setActivePage(url: String) {
         activePage.set(url)
     }
 
-    fun checkNetworkRequest(url: String, source: String, type: String): BlockDecision? {
-        if (source.isBlank()) {
-            _state.update { it.copy(unknownSourceCount = it.unknownSourceCount + 1) }
-        }
-        return synchronized(engineLock) {
-            val activeEngine = engine
-            if (activeEngine == null) {
-                _state.update { it.copy(failOpenCount = it.failOpenCount + 1) }
-                return@synchronized null
-            }
-            try {
-                activeEngine.checkNetworkRequest(url, source, type)
-            } catch (exception: Exception) {
-                Log.e(TAG, "Filter request check failed; allowing the request", exception)
-                _state.update { it.copy(failOpenCount = it.failOpenCount + 1) }
-                null
-            }
-        }
+    fun shouldBlockNavigation(targetUrl: String, sourceUrl: String): Boolean {
+        if (!isBlockingEnabled || sourceUrl.isBlank()) return false
+        if (!isCrossSiteNavigation(targetUrl, sourceUrl)) return false
+        val decision = checkNetworkRequest(targetUrl, sourceUrl, "document") ?: return false
+        return decision.matched && !decision.exception
     }
 
-    fun cosmeticResources(url: String) = synchronized(engineLock) {
-        try {
-            engine?.cosmeticResources(url)
+    fun checkNetworkRequest(url: String, source: String, type: String): BlockDecision? {
+        if (source.isBlank()) {
+            unknownSourceCounter.incrementAndGet()
+        }
+        val activeEngine = engineSnapshot.get() ?: engineRwLock.read { engine }
+        if (activeEngine == null) {
+            val count = failOpenCounter.incrementAndGet()
+            _state.update { it.copy(failOpenCount = count) }
+            return null
+        }
+        return try {
+            activeEngine.checkNetworkRequest(url, source, type)
         } catch (exception: Exception) {
-            Log.e(TAG, "Cosmetic rules could not be loaded for the page", exception)
+            Log.e(TAG, "Filter request check failed; allowing the request", exception)
+            val count = failOpenCounter.incrementAndGet()
+            _state.update { it.copy(failOpenCount = count) }
             null
         }
     }
 
+    fun cosmeticResources(url: String) = try {
+        (engineSnapshot.get() ?: engine)?.cosmeticResources(url)
+    } catch (exception: Exception) {
+        Log.e(TAG, "Cosmetic rules could not be loaded for the page", exception)
+        null
+    }
+
     fun recordBlockedRequest() {
-        _state.update { it.copy(blockedRequestCount = it.blockedRequestCount + 1) }
+        statsTracker.recordBlockedRequest()
+        val count = blockedRequestCounter.incrementAndGet()
+        _state.update {
+            it.copy(
+                blockedRequestCount = count,
+                unknownSourceCount = unknownSourceCounter.get()
+            )
+        }
     }
 
     fun installServiceWorkerClient(pipeline: RequestPipeline): Boolean {
@@ -189,17 +444,23 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
 
     private suspend fun initialize() {
         try {
-            val resources = loadBundledResources()
-            val emptyEngine = AdblockEngine.create()
-            if (!emptyEngine.loadFilterList("! BraveO filter engine initialized\n") ||
-                !emptyEngine.loadResources(resources)
-            ) {
-                emptyEngine.close()
-                throw IllegalStateException("The native filter engine rejected its baseline resources")
-            }
-            publishEngine(emptyEngine)
+            val cached = readCachedFilters()
+            val initialRules = cached?.rules ?: loadBundledBaselineFilters()
+            val initialEngine = buildEngine(initialRules)
+            publishEngine(initialEngine)
             _state.update {
-                it.copy(ready = true, statusMessage = "Updating content filter lists")
+                it.copy(
+                    ready = true,
+                    loadedListCount = cached?.listCount ?: 1,
+                    statusMessage = if (cached != null) {
+                        "Using saved filter lists"
+                    } else {
+                        "Baseline protection active; updating filter lists"
+                    }
+                )
+            }
+            if (cached != null) {
+                statsTracker.recordFilterUpdated(cached.updatedAt)
             }
             refreshFilters(force = false)
         } catch (error: LinkageError) {
@@ -276,7 +537,7 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
         }
 
         if (fetched.size < MINIMUM_LISTS_FOR_UPDATE) {
-            val haveUsableEngine = synchronized(engineLock) { engine != null }
+            val haveUsableEngine = engineRwLock.read { engine != null }
             _state.update {
                 it.copy(
                     ready = haveUsableEngine,
@@ -296,13 +557,15 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
         }
         try {
             val replacement = buildEngine(combinedRules)
+            val updatedAt = System.currentTimeMillis()
             saveCachedFilters(
                 CachedFilterBundle(
                     rules = combinedRules,
                     listCount = fetched.size,
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = updatedAt
                 )
             )
+            statsTracker.recordFilterUpdated(updatedAt)
             if (!publishEngine(replacement)) return
             _state.update {
                 it.copy(
@@ -325,7 +588,7 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
             Log.e(TAG, "Native filter-list update failed", error)
             _state.update {
                 it.copy(
-                    ready = synchronized(engineLock) { engine != null },
+                    ready = engineRwLock.read { engine != null },
                     updating = false,
                     statusMessage = "Using previous filters; update failed"
                 )
@@ -336,7 +599,19 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
     private fun buildEngine(rules: String): AdblockEngine {
         val newEngine = AdblockEngine.create()
         try {
-            check(newEngine.loadFilterList(rules)) { "Filter list load failed" }
+            val quarantineRules = readQuarantineRules()
+            val mergedRules = buildString {
+                append(rules)
+                append("\n\n! BraveO core ad & YouTube fallback rules\n")
+                append(BRAVEO_CORE_FALLBACK_RULES)
+                append("\n\n! BraveO YouTube Music layout protection\n")
+                append(YOUTUBE_MUSIC_COSMETIC_EXCEPTIONS)
+                if (quarantineRules.isNotBlank()) {
+                    append("\n\n! BraveO dynamic quarantine\n")
+                    append(quarantineRules)
+                }
+            }
+            check(newEngine.loadFilterList(mergedRules)) { "Filter list load failed" }
             check(newEngine.loadResources(loadBundledResources())) {
                 "Scriptlet resources load failed"
             }
@@ -352,13 +627,14 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
 
     private fun publishEngine(replacement: AdblockEngine): Boolean {
         var wasPublished = false
-        val previous = synchronized(engineLock) {
+        val previous = engineRwLock.write {
             if (closed.get()) {
                 replacement.close()
-                return@synchronized null
+                return@write null
             }
             val old = engine
             engine = replacement
+            engineSnapshot.set(replacement)
             generationCounter.incrementAndGet()
             wasPublished = true
             old
@@ -367,8 +643,78 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
         return wasPublished
     }
 
+    private suspend fun healYouTubeFilters() {
+        if (!updateInProgress.compareAndSet(false, true)) return
+        try {
+            val healTargets = FILTER_LISTS.filter {
+                it.name == "uBlock quick fixes" || it.name == "uBlock filters"
+            }
+            val fetched = kotlinx.coroutines.coroutineScope {
+                healTargets.map { filter -> async { downloadFilterList(filter) } }
+                    .awaitAll()
+                    .filterNotNull()
+            }
+            if (fetched.isEmpty()) return
+            val cached = readCachedFilters()
+            val baseRules = cached?.rules ?: loadBundledBaselineFilters()
+            val healedRules = fetched.joinToString("\n\n") { list ->
+                "! BraveO auto-heal source: ${list.name}\n${list.contents}"
+            }
+            val combined = "$baseRules\n\n$healedRules"
+            val replacement = buildEngine(combined)
+            publishEngine(replacement)
+            _state.update {
+                it.copy(
+                    ready = true,
+                    statusMessage = "Auto-healed filters after ad-slip detection"
+                )
+            }
+        } catch (exception: Exception) {
+            Log.w(TAG, "Auto-heal filter refresh failed", exception)
+        } finally {
+            updateInProgress.set(false)
+        }
+    }
+
+    private fun readQuarantineRules(): String {
+        if (!quarantineFile.isFile) return ""
+        return try {
+            quarantineFile.readText(StandardCharsets.UTF_8)
+        } catch (_: IOException) {
+            ""
+        }
+    }
+
+    private fun recordQuarantineRule(rule: String) {
+        try {
+            val existing = if (quarantineFile.isFile) {
+                quarantineFile.readLines(StandardCharsets.UTF_8)
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.startsWith("!") }
+                    .toMutableList()
+            } else {
+                mutableListOf()
+            }
+            if (rule in existing) return
+            existing.add(rule)
+            val trimmed = existing.takeLast(MAX_QUARANTINE_RULES)
+            quarantineFile.writeText(trimmed.joinToString("\n"), StandardCharsets.UTF_8)
+        } catch (exception: IOException) {
+            Log.w(TAG, "Could not persist dynamic quarantine rule", exception)
+        }
+    }
+
     private fun loadBundledResources(): String =
-        appContext.assets.open(RESOURCES_ASSET).bufferedReader().use { it.readText() }
+        ensureResourceAliases(
+            appContext.assets.open(RESOURCES_ASSET).bufferedReader().use { it.readText() }
+        )
+
+    private fun loadBundledBaselineFilters(): String = try {
+        appContext.assets.open(BASELINE_FILTERS_ASSET).bufferedReader().use { it.readText() }
+    } catch (exception: IOException) {
+        Log.w(TAG, "Bundled baseline filters missing; starting with empty rules", exception)
+        "! BraveO filter engine initialized\n"
+    }
 
     private suspend fun downloadFilterList(filter: FilterList): DownloadedFilterList? =
         withContext(Dispatchers.IO) {
@@ -478,10 +824,13 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
         if (!closed.compareAndSet(false, true)) return
         removeServiceWorkerClient()
         scope.cancel()
-        synchronized(engineLock) {
-            engine?.close()
+        val old = engineRwLock.write {
+            val current = engine
             engine = null
+            engineSnapshot.set(null)
+            current
         }
+        old?.close()
     }
 
     private data class FilterList(val name: String, val url: String)
@@ -490,7 +839,15 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
         const val TAG = "BraveOFilters"
         const val PREFERENCES_NAME = "content_filter_preferences"
         const val PREFERENCE_ENABLED = "enabled"
+        const val PREFERENCE_BLOCKING_LEVEL = "blocking_level"
+        const val PREFERENCE_BLOCK_REDIRECTS_POPUPS = "block_redirects_popups"
+        const val PREFERENCE_STRIP_TRACKING = "strip_tracking"
+        const val PREFERENCE_BACKGROUND_PLAY = "background_play"
         const val RESOURCES_ASSET = "adblock/resources.json"
+        const val BASELINE_FILTERS_ASSET = "adblock/baseline-filters.txt"
+        const val QUARANTINE_FILE_NAME = "dynamic-quarantine.txt"
+        const val MAX_QUARANTINE_RULES = 200
+        const val AD_SLIP_HEAL_COOLDOWN_MS = 15 * 60 * 1000L
         const val CACHE_FILE_NAME = "content-filters.txt"
         const val CACHE_HEADER_PREFIX = "! BraveO cache updated="
         val CACHE_HEADER = Regex("""! BraveO cache updated=(\d+) lists=(\d+)""")
@@ -503,6 +860,25 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
         const val MINIMUM_LISTS_FOR_UPDATE = 2
         const val UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000L
         const val USER_AGENT = "BraveO/1.0 (Android; filter-list update)"
+        val BRAVEO_CORE_FALLBACK_RULES = """
+            ||doubleclick.net^
+            ||googlesyndication.com^
+            ||googleadservices.com^
+            ||adservice.google.com^
+            ||pagead2.googlesyndication.com^
+            ||tpc.googlesyndication.com^
+            ||youtube.com/pagead/*
+            ||youtube.com/api/stats/ads*
+            ||youtube.com/ptracking*
+            ||youtube.com/get_midroll_info*
+            ||music.youtube.com/pagead/*
+            ||music.youtube.com/api/stats/ads*
+            ||music.youtube.com/ptracking*
+            ||music.youtube.com/get_midroll_info*
+            m.youtube.com##ytm-promoted-sparkles-web-renderer
+            m.youtube.com##ytm-companion-ad-renderer
+            youtube.com##ytd-ad-slot-renderer
+        """.trimIndent()
         val FILTER_LISTS = listOf(
             FilterList(
                 "EasyList",
@@ -519,6 +895,14 @@ internal class AdBlockRuntime(context: Context) : AutoCloseable {
             FilterList(
                 "uBlock quick fixes",
                 "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt"
+            ),
+            FilterList(
+                "uBlock privacy",
+                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt"
+            ),
+            FilterList(
+                "uBlock annoyances",
+                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-others.txt"
             )
         )
     }

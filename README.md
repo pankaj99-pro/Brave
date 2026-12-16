@@ -63,3 +63,25 @@ video ads and will not bypass YouTube advertising, authentication, DRM, or
 playback restrictions. Ordinary third-party web-content filtering is a
 separate future feature and cannot guarantee that all tracking or advertising
 is removed.
+
+## License & Rights (GNU GPLv3)
+
+BraveO is free and open-source software licensed under the **GNU General Public License v3.0 (GPLv3)** (or later, at your option).
+
+### Your Rights Under GPLv3
+- **Freedom to Use:** You may run and use BraveO for any purpose, personal or commercial, without restriction.
+- **Freedom to Study & Modify:** You have full access to the source code and may inspect, modify, and adapt it to fit your needs.
+- **Freedom to Share:** You may redistribute verbatim copies of BraveO's source code or binaries in any medium.
+- **Freedom to Share Modifications:** You may distribute modified versions of BraveO, provided that you release your modifications under the same **GPLv3** license.
+
+### Conditions & Obligations
+- **Copyleft (Share-Alike):** Any derivative work or combined application that links against or incorporates BraveO's GPLv3-licensed code must also be licensed and distributed under GPLv3 with complete corresponding source code made available.
+- **Preserve Notices & Attribution:** All original copyright notices, license notices, and third-party attribution files (including `FLOW_ATTRIBUTION.md` for any adapted upstream components) must be retained intact.
+- **Document Changes:** Modified files must carry prominent notices stating that you changed the files and the date of any change.
+- **No Closed-Source Linking:** BraveO's GPLv3 components may not be combined into proprietary or closed-source distributions.
+
+### Patent Grant & Warranty Disclaimer
+- **Patent Grant:** Contributors grant a royalty-free patent license for any patent claims necessarily infringed by their contributions, subject to GPLv3 terms.
+- **No Warranty:** BraveO is provided **"AS IS"**, without warranty of any kind, express or implied, including warranties of merchantability or fitness for a particular purpose. In no event shall the authors or copyright holders be liable for any damages arising from the use of this software.
+
+Full license terms: <https://www.gnu.org/licenses/gpl-3.0.html>
